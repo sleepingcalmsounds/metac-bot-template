@@ -58,6 +58,23 @@ def _is_rate_limit_error(error: Exception) -> bool:
     return "ratelimit" in text or "rate_limit" in text or "rate limit" in text
 
 
+def _is_schema_bad_request(error: Exception) -> bool:
+    # 2026-12-16 test run: one question failed with HTTP 400
+    # 'Unknown name "responseJsonSchema"' from a Google AI Studio
+    # endpoint reached via OpenRouter (model google/gemini-3-flash-preview),
+    # a model/provider pair that appears nowhere in this repo or in
+    # forecasting-tools 0.3.5 / litellm 1.105.1 routing for
+    # "gemini/gemini-3.5-flash-lite" (litellm routes the gemini/ prefix
+    # straight to Google AI Studio, and structure_output is prompt-only,
+    # never sending response_format). Whatever layer produced that call,
+    # a schema-shaped 400 must not kill the question: retry it on the
+    # pinned fallback with bare parameters (see _invoke_fallback).
+    text = f"{type(error).__name__}: {error}".lower()
+    return "responsejsonschema" in text or (
+        "400" in text and ("badrequest" in text or "invalid json payload" in text)
+    )
+
+
 class FallbackLlm(GeneralLlm):
     """GeneralLlm that retries on FALLBACK_MODEL after a rate-limit error.
 
@@ -75,18 +92,59 @@ class FallbackLlm(GeneralLlm):
             for key in ("temperature", "timeout", "max_tokens")
             if key in kwargs
         }
+        # custom_llm_provider pins litellm to Google AI Studio directly,
+        # so the fallback can never be re-routed through OpenRouter (whose
+        # BYOK Google endpoint rejected responseJsonSchema on 2026-12-16).
         self._fallback = GeneralLlm(
-            model=FALLBACK_MODEL, allowed_tries=3, **fallback_kwargs
+            model=FALLBACK_MODEL,
+            custom_llm_provider="gemini",
+            allowed_tries=3,
+            **fallback_kwargs,
         )
+        # Bare-parameter fallback: no temperature/timeout/max_tokens and
+        # no structured-output parameters of any kind. structure_output
+        # (the parser path) is prompt-only, so plain text is all it needs.
+        self._fallback_bare = GeneralLlm(
+            model=FALLBACK_MODEL,
+            custom_llm_provider="gemini",
+            allowed_tries=1,
+        )
+
+    async def _invoke_fallback(self, prompt, system_prompt=None) -> str:
+        try:
+            return await self._fallback.invoke(prompt, system_prompt=system_prompt)
+        except Exception as error:
+            if not _is_schema_bad_request(error):
+                raise
+            logger.warning(
+                "Fallback model %s returned a schema-shaped 400; retrying "
+                "once with bare parameters. Original error: %s",
+                FALLBACK_MODEL,
+                error,
+            )
+            return await self._fallback_bare.invoke(
+                prompt, system_prompt=system_prompt
+            )
 
     async def invoke(self, prompt, system_prompt=None) -> str:
         if not os.getenv("GEMINI_API_KEY"):
             return await super().invoke(prompt, system_prompt=system_prompt)
         if self.model in FallbackLlm._rate_limited_models:
-            return await self._fallback.invoke(prompt, system_prompt=system_prompt)
+            return await self._invoke_fallback(prompt, system_prompt=system_prompt)
         try:
             return await super().invoke(prompt, system_prompt=system_prompt)
         except Exception as error:
+            if _is_schema_bad_request(error):
+                logger.warning(
+                    "Primary model %s returned a schema-shaped 400; "
+                    "retrying on %s. Original error: %s",
+                    self.model,
+                    FALLBACK_MODEL,
+                    error,
+                )
+                return await self._invoke_fallback(
+                    prompt, system_prompt=system_prompt
+                )
             if not _is_rate_limit_error(error):
                 raise
             FallbackLlm._rate_limited_models.add(self.model)
@@ -97,7 +155,7 @@ class FallbackLlm(GeneralLlm):
                 FALLBACK_MODEL,
                 error,
             )
-            return await self._fallback.invoke(prompt, system_prompt=system_prompt)
+            return await self._invoke_fallback(prompt, system_prompt=system_prompt)
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -848,7 +906,17 @@ if __name__ == "__main__":
         kept_reports.append(report)
     forecast_reports = kept_reports
 
-    template_bot.log_report_summary(forecast_reports)
+    # One failed question must not fail the whole run when the rest
+    # succeeded and were published (2026-12-16 test run: 9/10 posted,
+    # 1 schema-400, whole job marked failure). log_report_summary still
+    # logs every exception; only re-raise when nothing succeeded, so a
+    # total failure stays a failure.
+    any_success = any(
+        not isinstance(report, Exception) for report in forecast_reports
+    )
+    template_bot.log_report_summary(
+        forecast_reports, raise_errors=not any_success
+    )
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
