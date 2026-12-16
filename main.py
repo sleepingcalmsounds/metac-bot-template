@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -43,6 +44,60 @@ from forecasting_tools import (
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
+
+# Backup model used when the primary (Groq) model hits its rate limit.
+# Added 2026-12-16 after the Metaculus Cup run exhausted Groq's
+# qwen/qwen3.8-27b daily request cap (RPD 100) and failed. The Gemini
+# Flash Lite free tier allows RPD 500; the API key is read from the
+# GEMINI_API_KEY environment variable (GitHub Actions secret).
+FALLBACK_MODEL = "gemini/gemini-3.5-flash-lite"
+
+
+def _is_rate_limit_error(error: Exception) -> bool:
+    text = f"{type(error).__name__}: {error}".lower()
+    return "ratelimit" in text or "rate_limit" in text or "rate limit" in text
+
+
+class FallbackLlm(GeneralLlm):
+    """GeneralLlm that retries on FALLBACK_MODEL after a rate-limit error.
+
+    Once a primary model has rate-limited during a run, later calls go
+    straight to the fallback instead of burning retries (and wall time)
+    against an exhausted daily quota.
+    """
+
+    _rate_limited_models: set[str] = set()
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        fallback_kwargs = {
+            key: kwargs[key]
+            for key in ("temperature", "timeout", "max_tokens")
+            if key in kwargs
+        }
+        self._fallback = GeneralLlm(
+            model=FALLBACK_MODEL, allowed_tries=3, **fallback_kwargs
+        )
+
+    async def invoke(self, prompt, system_prompt=None) -> str:
+        if not os.getenv("GEMINI_API_KEY"):
+            return await super().invoke(prompt, system_prompt=system_prompt)
+        if self.model in FallbackLlm._rate_limited_models:
+            return await self._fallback.invoke(prompt, system_prompt=system_prompt)
+        try:
+            return await super().invoke(prompt, system_prompt=system_prompt)
+        except Exception as error:
+            if not _is_rate_limit_error(error):
+                raise
+            FallbackLlm._rate_limited_models.add(self.model)
+            logger.warning(
+                "Primary model %s rate-limited; falling back to %s for the "
+                "rest of this run. Original error: %s",
+                self.model,
+                FALLBACK_MODEL,
+                error,
+            )
+            return await self._fallback.invoke(prompt, system_prompt=system_prompt)
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -715,16 +770,20 @@ if __name__ == "__main__":
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
+        # FallbackLlm = same primary models, but a Groq rate-limit error
+        # retries the call on Gemini Flash Lite (see FallbackLlm above).
+        # allowed_tries is 3 (was 8) so an exhausted daily quota fails
+        # over to the backup quickly instead of retrying for minutes.
         llms={
-            "default": GeneralLlm(
+            "default": FallbackLlm(
                 model="groq/openai/gpt-oss-120b",
                 temperature=0.3,
                 timeout=40,
-                allowed_tries=8,
+                allowed_tries=3,
             ),
-            "researcher": GeneralLlm(model="groq/qwen/qwen3.8-27b", allowed_tries=8, max_tokens=800),
-            "summarizer": GeneralLlm(model="groq/qwen/qwen3.8-27b", allowed_tries=8, max_tokens=800),
-            "parser": GeneralLlm(model="groq/qwen/qwen3.8-27b", allowed_tries=8),
+            "researcher": FallbackLlm(model="groq/qwen/qwen3.8-27b", allowed_tries=3, max_tokens=800),
+            "summarizer": FallbackLlm(model="groq/qwen/qwen3.8-27b", allowed_tries=3, max_tokens=800),
+            "parser": FallbackLlm(model="groq/qwen/qwen3.8-27b", allowed_tries=3),
         },
     )
 
@@ -774,6 +833,20 @@ if __name__ == "__main__":
                 "bot-testing-area", return_exceptions=True
             )
         )
+
+    # A question that closed to forecasting between listing and posting
+    # returns HTTP 405 from the forecast endpoint. That is not a bot
+    # failure, so drop those entries instead of letting log_report_summary
+    # fail the whole run (seen 2026-12-16 Metaculus Cup run).
+    kept_reports = []
+    for report in forecast_reports:
+        if isinstance(report, Exception) and "already closed to forecasting" in str(
+            report
+        ):
+            logger.warning("Skipping question closed to forecasting: %s", report)
+            continue
+        kept_reports.append(report)
+    forecast_reports = kept_reports
 
     template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
